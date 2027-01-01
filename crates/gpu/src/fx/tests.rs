@@ -247,7 +247,14 @@ fn a_stroke_uses_the_chamfer_narrow_and_the_exact_field_wide() {
     use photocraft_doc::{FxCommon, FxPaint, StrokeFx, StrokePosition};
     let light = GlobalLight::default();
     let stroke = |size, position| {
-        Effect::Stroke(StrokeFx { common: FxCommon::new(BlendMode::Normal, 1.0), size, position, paint: FxPaint::Color(Color::BLACK), overprint: false })
+        Effect::Stroke(StrokeFx {
+            common: FxCommon::new(BlendMode::Normal, 1.0),
+            size,
+            position,
+            paint: FxPaint::Color(Color::BLACK),
+            overprint: false,
+            fill: Default::default(),
+        })
     };
     // Narrow (< STROKE_CHAMFER_MAX): the chamfer, exactly as before #3646.
     let narrow = program(&stroke(6.0, StrokePosition::Outside), &light, false);
@@ -319,6 +326,136 @@ fn bands_end_at_the_coordinate_ceiling() {
     assert_eq!(super::bands(Rect::new(0, 0, 8, 10), 0).len(), 10, "a zero step still makes progress");
 }
 
+/// #15302: only the Softer Gaussian outer glow averages the contour at subpixel positions.
+/// The source must stay unshifted and the final stage must request the extra input pixel.
+/// Inner Glow's AA is a separate coverage pass; it must not acquire the outer glow's sampling.
+#[test]
+fn anti_aliased_outer_glow_samples_the_blurred_map() {
+    use photocraft_doc::{Contour, FxCommon, FxPaint, Glow, GlowSource, GlowTechnique};
+    let pts: [(f32, f32); 11] = [
+        (0.0, 0.0),
+        (0.117, 0.023),
+        (0.172, 0.055),
+        (0.234, 0.117),
+        (0.305, 0.234),
+        (0.383, 0.414),
+        (0.523, 0.688),
+        (0.617, 0.812),
+        (0.703, 0.891),
+        (0.805, 0.953),
+        (1.0, 1.0),
+    ];
+    let gaussian = Contour::Custom {
+        name: "Gaussian".into(),
+        points: pts.iter().map(|(input, output)| photocraft_doc::adjust::CurvePoint { input: *input, output: *output }).collect(),
+        corners: (0..pts.len()).map(|i| i > 0 && i < pts.len() - 1).collect(),
+    };
+    let glow = |anti_aliased: bool, contour: Contour, technique: GlowTechnique| Glow {
+        common: FxCommon::new(BlendMode::Normal, 1.0),
+        paint: FxPaint::Color(photocraft_color::Color::BLACK),
+        technique,
+        spread: 0.0,
+        size: 10.0,
+        contour,
+        anti_alias: anti_aliased,
+        range: 0.5,
+        jitter: 0.0,
+        noise: 0.0,
+        source: GlowSource::Edge,
+    };
+    fn shift_stages(p: &MapProgram) -> Vec<&Stage> {
+        p.stages.iter().filter(|s| s.kernel == Kernel::MShift).collect()
+    }
+    let light = GlobalLight::default();
+    // An outer Softer glow at Spread 0 normally builds no shift stage at all.
+    let off = program(&Effect::OuterGlow(glow(false, gaussian.clone(), GlowTechnique::Softer)), &light, false);
+    assert_eq!(shift_stages(&off).len(), 0, "an outer glow without Anti-aliased takes no shift stage");
+    let on = program(&Effect::OuterGlow(glow(true, gaussian.clone(), GlowTechnique::Softer)), &light, false);
+    assert!(shift_stages(&on).is_empty(), "a source shift would apply the offset twice");
+    let finish = on.stages.last().unwrap();
+    assert_eq!(finish.kernel, Kernel::MFinish);
+    assert_eq!(finish.p0[2], 2.0, "supersample the contour");
+    assert_eq!(finish.radius, 1, "read the next row and column even across page boundaries");
+    assert_eq!(off.stages.last().unwrap().radius, 0);
+    assert_ne!(on.key, off.key, "the flag has to invalidate the cached program");
+    // Unmeasured cases keep today's stages.
+    let linear = program(&Effect::OuterGlow(glow(true, Contour::Linear, GlowTechnique::Softer)), &light, false);
+    assert_eq!(shift_stages(&linear).len(), 0, "a Linear-contour outer glow still ignores Anti-aliased (#14951 leaves that contour unmeasured)");
+    assert_eq!(linear.stages.last().unwrap().radius, 0);
+    let precise_on = program(&Effect::OuterGlow(glow(true, gaussian.clone(), GlowTechnique::Precise)), &light, false);
+    let precise_off = program(&Effect::OuterGlow(glow(false, gaussian.clone(), GlowTechnique::Precise)), &light, false);
+    assert_eq!(precise_on.key, precise_off.key, "the Precise technique still ignores Anti-aliased (#14951 leaves it unmeasured)");
+    let inner_on = program(&Effect::InnerGlow(glow(true, gaussian.clone(), GlowTechnique::Softer)), &light, false);
+    let inner_off = program(&Effect::InnerGlow(glow(false, gaussian, GlowTechnique::Softer)), &light, false);
+    assert_ne!(inner_on.key, inner_off.key, "the checkbox invalidates the Inner Glow map without moving its source");
+    assert_eq!(shift_stages(&inner_on).len(), 1, "the inner glow keeps its one (invert) stage");
+    assert_eq!(shift_stages(&inner_on)[0].p0, [0.0, 0.0, 0.0, 1.0], "and that stage stays the identity shift");
+}
+
+/// Dilation and identity blurs keep the original program. Every other eligible size needs
+/// the contour footprint, including a nonzero Spread that rounds to zero dilation.
+#[test]
+fn anti_aliased_outer_glow_stage_follows_the_measured_geometry() {
+    use photocraft_doc::{Contour, FxCommon, FxPaint, Glow, GlowSource, GlowTechnique};
+    let pts: [(f32, f32); 11] = [
+        (0.0, 0.0),
+        (0.117, 0.023),
+        (0.172, 0.055),
+        (0.234, 0.117),
+        (0.305, 0.234),
+        (0.383, 0.414),
+        (0.523, 0.688),
+        (0.617, 0.812),
+        (0.703, 0.891),
+        (0.805, 0.953),
+        (1.0, 1.0),
+    ];
+    let gaussian = || Contour::Custom {
+        name: "Gaussian".into(),
+        points: pts.iter().map(|(input, output)| photocraft_doc::adjust::CurvePoint { input: *input, output: *output }).collect(),
+        corners: (0..pts.len()).map(|i| i > 0 && i < pts.len() - 1).collect(),
+    };
+    let glow = |size: f32, spread: f32, anti_aliased: bool| Glow {
+        common: FxCommon::new(BlendMode::Normal, 1.0),
+        paint: FxPaint::Color(photocraft_color::Color::BLACK),
+        technique: GlowTechnique::Softer,
+        spread,
+        size,
+        contour: gaussian(),
+        anti_alias: anti_aliased,
+        range: 0.5,
+        jitter: 0.0,
+        noise: 0.0,
+        source: GlowSource::Edge,
+    };
+    let contour_key = |e: &Effect| {
+        let p = program(e, &GlobalLight::default(), false);
+        assert!(!p.stages.iter().any(|s| s.kernel == Kernel::MShift));
+        let finish = p.stages.last().unwrap();
+        assert_eq!(finish.kernel, Kernel::MFinish);
+        ((finish.p0[2], finish.radius), p.key)
+    };
+    for (size, spread, what) in [
+        (1.0, 0.0, "Size 1 (blur width 1: the identity)"),
+        (2.0, 0.5, "Size 2 Spread 50 % (blur width 1)"),
+        (10.0, 0.5, "Size 10 Spread 50 % (dilates 5 px)"),
+        (10.0, 0.05, "Size 10 Spread 5 % (dilates 1 px too)"),
+    ] {
+        let on = contour_key(&Effect::OuterGlow(glow(size, spread, true)));
+        let off = contour_key(&Effect::OuterGlow(glow(size, spread, false)));
+        assert_eq!(on, off, "the {what} outer glow program moved with Anti-aliased: on {:?}, off {:?}", on.0, off.0);
+    }
+    for size in [1.2, 1.5, 2.0, 3.0, 20.0] {
+        let (mode, _) = contour_key(&Effect::OuterGlow(glow(size, 0.0, true)));
+        assert_eq!(mode, (2.0, 1), "Size {size} at Spread 0 must sample the contour over the pixel");
+    }
+    let thin = contour_key(&Effect::OuterGlow(glow(10.0, 0.04, true)));
+    assert_eq!(thin.0, (2.0, 1), "Spread 4 % dilates nothing (round(0.4) = 0)");
+    let thin_off = contour_key(&Effect::OuterGlow(glow(10.0, 0.04, false)));
+    assert_eq!(thin_off.0, (1.0, 0), "single contour lookup with the flag off");
+    assert_ne!(thin.1, thin_off.1, "the flag still invalidates that program's key");
+}
+
 #[test]
 fn group_key_tracks_uncached_shape_alignment() {
     use photocraft_doc::ShapeLayer;
@@ -364,6 +501,130 @@ fn size_one_inner_shadow_convolves_the_cpus_kernel() {
         assert_eq!(*radius, r6);
         assert_eq!(lut.as_slice(), w6.as_slice(), "Size 6 stays on the tent");
     }
+}
+
+/// #14950: the Size 1 Outer Glow program convolves the ¼–½–¼ taps the CPU's `glow_map` applies,
+/// instead of dropping the identity width-1 blur, so both compositors build the same map. A Size 10
+/// outer glow still takes the tent of its size, and a Size 1 Inner Glow takes the same published
+/// taps through main's own #14924 branch, untouched by this one.
+#[test]
+fn size_one_outer_glow_convolves_the_cpus_kernel() {
+    use crate::plan::Kernel;
+    use photocraft_doc::{FxPaint, Glow, GlowSource, GlowTechnique};
+    let light = GlobalLight::default();
+    let softer = |size: f32| Glow {
+        common: FxCommon::new(BlendMode::Normal, 1.0),
+        paint: FxPaint::Color(photocraft_color::Color::BLACK),
+        technique: GlowTechnique::Softer,
+        spread: 0.0,
+        size,
+        contour: Contour::Linear,
+        anti_alias: false,
+        range: 0.5,
+        jitter: 0.0,
+        noise: 0.0,
+        source: GlowSource::Edge,
+    };
+    let blurs = |e: &Effect| {
+        program(e, &light, false)
+            .stages
+            .iter()
+            .filter(|st| st.kernel == Kernel::MBlur)
+            .map(|st| (st.radius, st.lut.clone().map(|l| (*l).clone()).unwrap_or_default()))
+            .collect::<Vec<_>>()
+    };
+    let one = blurs(&Effect::OuterGlow(softer(1.0)));
+    assert_eq!(one.len(), 2, "two separable passes over the Size 1 outer glow map");
+    let (r1, w1) = photocraft_compose::effects::size_one_kernel();
+    for (radius, lut) in &one {
+        assert_eq!(*radius, r1, "the Size 1 kernel radius");
+        assert_eq!(lut.as_slice(), w1.as_slice(), "the taps the CPU map applies");
+    }
+    let (r10, w10) = photocraft_compose::effects::tent_kernel(10.0);
+    let ten = blurs(&Effect::OuterGlow(softer(10.0)));
+    assert_eq!(ten.len(), 2, "a Size 10 outer glow still blurs twice");
+    for (radius, lut) in &ten {
+        assert_eq!(*radius, r10);
+        assert_eq!(lut.as_slice(), w10.as_slice(), "Size 10 stays on the tent");
+    }
+    let inner1 = blurs(&Effect::InnerGlow(softer(1.0)));
+    assert_eq!(inner1.len(), 2, "main's #14924 arm: a Size 1 inner glow now blurs with the Size 1 taps");
+    for (radius, lut) in &inner1 {
+        assert_eq!(*radius, r1);
+        assert_eq!(lut.as_slice(), w1.as_slice(), "the inner Size 1 program takes the same published taps");
+    }
+}
+
+/// The second review thread on this PR asks what the Size 1 branch does to semi-transparent and
+/// anti-aliased source pixels, whose behaviour issue #14950 leaves unmeasured. The glow program
+/// takes its kernel from the effect settings alone and reads only the layer's shape: no distance
+/// field, no second input, so this side has nothing to gate a source-alpha rule on. Convolving the
+/// published `size_one_kernel` over the reviewer's input (the issue's rectangle at alpha 0.5) the
+/// way `fs_mblur` does lands on exactly the numbers the CPU's `size_one_blur` gives for the same
+/// rectangle, pinned in compose `outer_glow_size_one_tests::size_one_at_half_alpha_adds_the_quarter_ramp_of_the_review`:
+/// 0.125 on the first pixel above a half-alpha edge, 0.375 on the edge pixel, 0 two pixels out.
+#[test]
+fn size_one_kernel_convolve_matches_the_cpu_on_a_half_alpha_edge() {
+    use photocraft_doc::{Glow, GlowSource, GlowTechnique};
+    let (w, h) = (40usize, 30usize);
+    let mut v = vec![0.0f32; w * h];
+    for y in 5..25 {
+        for x in 10..30 {
+            v[y * w + x] = 0.5;
+        }
+    }
+    let (r, taps) = photocraft_compose::effects::size_one_kernel();
+    let r = i64::from(r);
+    let (wi, hi) = (w as i64, h as i64);
+    let at = |s: &[f32], x: i64, y: i64| -> f32 { if x < 0 || y < 0 || x >= wi || y >= hi { 0.0 } else { s[(y * wi + x) as usize] } };
+    // Two separable passes with the published taps, zero outside the region: `fs_mblur`.
+    let mut tmp = vec![0.0f32; v.len()];
+    for y in 0..hi {
+        for x in 0..wi {
+            let mut acc = 0.0;
+            for (i, tap) in taps.iter().enumerate() {
+                acc += at(&v, x + i as i64 - r, y) * *tap;
+            }
+            tmp[(y * wi + x) as usize] = acc;
+        }
+    }
+    let mut out = vec![0.0f32; v.len()];
+    for y in 0..hi {
+        for x in 0..wi {
+            let mut acc = 0.0;
+            for (i, tap) in taps.iter().enumerate() {
+                acc += at(&tmp, x, y + i as i64 - r) * *tap;
+            }
+            out[(y * wi + x) as usize] = acc;
+        }
+    }
+    assert_eq!(out[4 * w + 20], 0.125, "one pixel above a half-alpha edge, as on the CPU");
+    assert_eq!(out[5 * w + 20], 0.375, "the half-alpha edge pixel itself, as on the CPU");
+    assert_eq!(out[3 * w + 20], 0.0, "nothing two pixels out");
+    // And the program really does read only the shape: a source-alpha gate would need a new input.
+    let light = GlobalLight::default();
+    let p = program(
+        &Effect::OuterGlow(Glow {
+            common: FxCommon::new(BlendMode::Normal, 1.0),
+            paint: photocraft_doc::FxPaint::Color(photocraft_color::Color::BLACK),
+            technique: GlowTechnique::Softer,
+            spread: 0.0,
+            size: 1.0,
+            contour: Contour::Linear,
+            anti_alias: false,
+            range: 0.5,
+            jitter: 0.0,
+            noise: 0.0,
+            source: GlowSource::Edge,
+        }),
+        &light,
+        false,
+    );
+    assert!(p.fields.is_empty(), "the Size 1 Softer glow program asks for no distance field");
+    assert!(
+        p.stages.iter().all(|st| matches!(st.a, Some(In::Shape) | Some(In::Val(_)))),
+        "every stage reads the layer shape or the previous stage, never a per-pixel alpha input"
+    );
 }
 
 /// #14934: the GPU's Inner Shadow program takes the same sub-pixel source offset as the CPU's

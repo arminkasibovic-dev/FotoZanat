@@ -203,14 +203,29 @@ fn query_key(app: &PhotocraftApp, params: &Value) -> u64 {
     let foreground = app.session.tools.foreground;
     foreground.map(f32::to_bits).hash(&mut key);
     // This runs several times per frame, including mere pointer motion. Debug-formatting a
-    // ProofView serializes the whole ICC profile/LUT; proof() also clones the default profile.
-    // Borrow the state and use the profile's memoized content hash instead.
-    let proof = app.session.active().and_then(|st| app.session.color().proof_ref(st.doc.id));
+    // ProofView serializes the whole ICC profile/LUT. Borrow the state and use the profile's
+    // memoized content hash instead.
+    let doc = app.session.active().map(|st| st.doc.id);
+    let proof = doc.and_then(|id| app.session.color().proof_ref(id));
     proof.is_some().hash(&mut key);
     if let Some(proof) = proof {
         let setup = &proof.setup;
         (setup.profile.content_hash(), setup.intent, setup.bpc, setup.simulate_paper, setup.kind).hash(&mut key);
         (proof.enabled, proof.gamut_warning, proof.gamut_threshold.to_bits()).hash(&mut key);
+    } else if params.get("select").and_then(Value::as_str) == Some("outOfGamut")
+        && let Some(id) = doc
+    {
+        // Without a state the document is judged by the working CMYK, whose ICC file can be replaced or
+        // become readable under the same setting. The profile is shared, not copied.
+        app.session.color().proof(id).setup.profile.content_hash().hash(&mut key);
+    }
+    // Both fast paths judge colour in the space the session shows the document in (#14224): the
+    // sampled-colour box runs through the document's profile, and so does the gamut mask, which for
+    // an untagged RGB or Grayscale document is Color Settings' working space. Hash the setting
+    // rather than the resolved profile, for the same reason as the proof setup above.
+    let color = app.session.color();
+    for mode in [photocraft_doc::ColorMode::Rgb, photocraft_doc::ColorMode::Grayscale] {
+        color.working_space_spec(mode).hash(&mut key);
     }
     key.finish().max(1)
 }
@@ -264,7 +279,7 @@ fn proxy_mask(app: &PhotocraftApp, proxy: &Document, k: u32, params: &Value) -> 
     }
     if params.get("select").and_then(Value::as_str) == Some("outOfGamut") {
         let pv = app.session.color().proof(proxy.id);
-        let (m, _) = photocraft_engine::color_cmds::gamut_mask(proxy, &pv.setup, pv.gamut_threshold).map_err(|e| e.to_string())?;
+        let (m, _) = app.session.color().gamut_mask(proxy, &pv.setup, pv.gamut_threshold).map_err(|e| e.to_string())?;
         let invert = params.get("invert").and_then(Value::as_bool).unwrap_or(false);
         let mut mask: Vec<f32> = m.iter().map(|v| f32::from(*v) / 255.0).map(|v| if invert { 1.0 - v } else { v }).collect();
         scope_preview(proxy, params, &mut mask);

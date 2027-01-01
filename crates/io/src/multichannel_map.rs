@@ -1,6 +1,6 @@
 //! Multichannel documents <-> PSD colour mode 7.
 //!
-//! A Multichannel document has no layers: its image is a set of ink (spot) channels, stored in
+//! A Multichannel PSD has no layer section: its image is a set of ink (spot) channels, stored in
 //! [`Document::channels`] with ink density as the value (1 = solid ink, like every spot channel).
 //! A PSD stores the same planes the way Photoshop shows them in the Channels panel: 0 (black) =
 //! solid ink, max = paper. Alpha-type channels (DisplayInfo kind 0 / 1) are stored as-is, like the
@@ -8,7 +8,7 @@
 //! 1045 and ink colours from DisplayInfo (1077), exactly as for spot channels in the other modes.
 
 use craft_psd::file::{GlobalLayerMask, LayerInfoPlacement};
-use craft_psd::resources::{ImageResource, ResolutionInfo, ids, version_info_resource};
+use craft_psd::resources::{ImageResource, ResolutionInfo, encode_resource_name, ids, version_info_resource};
 use craft_psd::{ColorMode as PsdMode, Compression, Header, ImageData, PsdFile, TaggedBlock};
 use photocraft_color::{Color, ColorMode, PixelFormat, SampleType};
 use photocraft_doc::{AlphaChannel, Document};
@@ -22,7 +22,7 @@ const GRID_AND_GUIDES: u16 = 1032;
 /// Alpha identifiers: one u32 per extra channel.
 const ALPHA_IDENTIFIERS: u16 = 1053;
 /// Resources that only describe layers: target layer (1024), layer groups (1026), layer
-/// selection ids (1069) and layer groups enabled (1072). A Multichannel document has no layers.
+/// selection ids (1069) and layer groups enabled (1072). A Multichannel PSD has no layer section.
 const LAYER_ONLY_RESOURCES: [u16; 4] = [ids::LAYER_STATE, ids::LAYER_GROUP_INFO, 1069, 1072];
 
 /// Value of sample `i` of a big-endian plane.
@@ -96,12 +96,14 @@ pub(crate) fn import(file: &PsdFile, all: &[u8], doc: &mut Document, names: &[St
 
 /// Writes a Multichannel document as a mode-7 PSD (no layer section; every channel a plane).
 /// A file past `size_limit` bytes is written as PSB (see `psd_export::fit_psd_size`); `None` keeps
-/// the version whatever the size.
+/// the version whatever the size. `uncompressed` writes the channels raw (Disable Compression of PSD and
+/// PSB Files); else they are RLE.
 pub(crate) fn document_to_psd(
     doc: &Document,
     force_psb: bool,
     size_limit: Option<u64>,
     patterns: Option<&[photocraft_doc::PsdGlobalBlock]>,
+    uncompressed: bool,
 ) -> Result<(PsdFile, Vec<String>), crate::IoError> {
     let mut warnings = Vec::new();
     // Photoshop's Multichannel mode is 8 or 16 bits per channel.
@@ -112,7 +114,9 @@ pub(crate) fn document_to_psd(
         }
         s => s,
     };
-    if !doc.layers.is_empty() {
+    // Image > Mode > Multichannel keeps an empty Background row for the Layers panel.
+    // Its pixels live in the ink channels, so writing the planes discards no layer pixels.
+    if !doc.is_multichannel_inks_only() {
         warnings.push("Multichannel documents have no layers: the layers were not written".into());
     }
     let canvas = doc.bounds();
@@ -140,7 +144,7 @@ pub(crate) fn document_to_psd(
         warnings.push("document exceeds 30000 px; written as PSB".into());
     }
     let header = Header::new(version, doc.size.width, doc.size.height, channels.len().max(1) as u16, psd_depth(sample), PsdMode::Multichannel);
-    let image_data = ImageData::encode(Compression::Rle, &planes, &header)
+    let image_data = ImageData::encode(if uncompressed { Compression::Raw } else { Compression::Rle }, &planes, &header)
         .or_else(|_| ImageData::encode(Compression::Raw, &planes, &header))
         .unwrap_or(ImageData::new(Compression::Raw, planes));
     let mut resources = vec![
@@ -189,16 +193,27 @@ pub(crate) fn layerless_file(
     if let Some(e) = &doc.metadata.exif {
         resources.push(ImageResource::new(ids::EXIF, photocraft_codecs::export_exif(e, ppi).into_owned()));
     }
+    // The timeline: the preserved resource while it still reads as the document's, else
+    // regenerated (a deleted timeline is written with `hasMotion` cleared), as in the layered export.
+    let timeline = crate::timeline_map::export_resource(doc);
+    let timeline_regenerated = timeline.is_some();
+    resources.extend(timeline.flatten().map(|data| ImageResource::new(crate::timeline_map::TIMELINE, data)));
     // Every other imported resource (print settings, IPTC, the layer-id seed, ...), except the
     // ones that only describe layers and any already written above.
     let written: Vec<u16> = resources.iter().map(|r| r.id).collect();
     let clipping_flatness = crate::psd_export::imported_clipping_flatness_edit(doc);
     for (id, name, data) in &doc.metadata.psd_resources {
-        if LAYER_ONLY_RESOURCES.contains(id) || written.contains(id) || !crate::psd_export::keep_imported_resource(doc, *id, data) || !keep(*id, data) {
+        let regenerated = timeline_regenerated && *id == crate::timeline_map::TIMELINE;
+        if regenerated
+            || LAYER_ONLY_RESOURCES.contains(id)
+            || written.contains(id)
+            || !crate::psd_export::keep_imported_resource(doc, *id, data)
+            || !keep(*id, data)
+        {
             continue;
         }
         let mut r = ImageResource::new(*id, crate::psd_export::imported_resource_data(*id, data, clipping_flatness));
-        r.name = crate::psd_export::legacy_name(name);
+        r.name = encode_resource_name(name);
         resources.push(r);
     }
     if let Some(data) = crate::annotations_map::fresh_scale_resource(doc) {
@@ -252,3 +267,7 @@ mod import_allocation_tests {
         assert!(decode(&[], usize::MAX, SampleType::F32).is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "multichannel_background_tests.rs"]
+mod background_tests;

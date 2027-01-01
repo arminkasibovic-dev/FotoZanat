@@ -1,6 +1,6 @@
 //! #17645: with an alpha channel targeted the Color panel shows one K slider over the Grayscale Ramp, and moving it
-//! sets a grey foreground; back on the composite it shows its own mode again. Layer mask and Quick Mask targets keep
-//! today's panel.
+//! sets a grey foreground; back on the composite it shows its own mode again. A layer mask target keeps today's panel;
+//! Quick Mask shows the K slider too (#31904, `panels/color_quick_mask_tests.rs`).
 
 use craft::color_ui::ui::{ColorPanelMode, ColorPanelRamp};
 use egui::accesskit::Role;
@@ -58,7 +58,7 @@ fn an_alpha_target_shows_one_k_slider_and_the_composite_its_own_mode() {
     let mut h = color_tab(app);
     assert_eq!(letters(&h), ["Gray"], "one K slider");
     assert_eq!(h.state().ui.color_panel.panel.mode, ColorPanelMode::RgbSliders, "the stored mode stays");
-    assert_eq!(h.state().session.tools.foreground, [0.0, 200.0 / 255.0, 0.0, 1.0], "the stored foreground stays");
+    assert_eq!(h.state().session.tools.foreground, photocraft_engine::ToolState::MASK_COLORS[0], "Alpha uses the mask foreground");
 
     // Drag along the K slider: the foreground becomes a grey.
     let rect = h.query_all_by_role(Role::Slider).find(|n| n.accesskit_node().label().is_some_and(|l| l == "Gray")).expect("the K slider").rect();
@@ -80,10 +80,11 @@ fn an_alpha_target_shows_one_k_slider_and_the_composite_its_own_mode() {
     h.state_mut().run("channel.target", json!({"channel": "composite"})).unwrap();
     h.run_steps(3);
     assert_eq!(letters(&h), ["Red", "Green", "Blue"], "the composite shows RGB Sliders again");
+    assert_eq!(h.state().session.tools.foreground, [0.0, 200.0 / 255.0, 0.0, 1.0], "the composite foreground is restored");
 }
 
 #[test]
-fn layer_mask_and_quick_mask_targets_keep_the_panel() {
+fn layer_mask_target_keeps_the_panel_and_quick_mask_shows_one_k_slider() {
     let mut app = app();
     let top = app.session.active().unwrap().active_layer.unwrap();
     app.run("layer.layerMask.revealAll", json!({"layer": top.0})).unwrap();
@@ -95,9 +96,9 @@ fn layer_mask_and_quick_mask_targets_keep_the_panel() {
     let app = h.state_mut();
     app.run("channel.target", json!({"channel": "composite"})).unwrap();
     app.run("select.editInQuickMaskMode", json!({"on": true})).unwrap();
-    assert!(!alpha_target(app), "Quick Mask");
+    assert!(!alpha_target(app), "Quick Mask is not an alpha target");
     h.run_steps(3);
-    assert_eq!(letters(&h), ["Red", "Green", "Blue"], "Quick Mask keeps RGB Sliders");
+    assert_eq!(letters(&h), ["Gray"], "Quick Mask shows one K slider (#31904)");
 }
 
 #[test]
@@ -113,4 +114,20 @@ fn settings_changed_while_forced_keep_the_stored_mode() {
     reported.mode = ColorPanelMode::LabSliders;
     state.take(reported, false);
     assert_eq!(state.panel.mode, ColorPanelMode::LabSliders);
+}
+
+#[test]
+fn inks_edited_in_the_panel_stay_the_colours_inks() {
+    use craft::behavior::EditEvent;
+    use craft::color_ui::ui::{PanelTarget, PickedColor};
+
+    let mut app = app();
+    app.run("tools.setColors", json!({"foreground": [1.0, 0.0, 0.5], "foregroundCmyk": [0.0, 1.0, 0.0, 0.0]})).unwrap();
+    let before = PickedColor::in_model(super::srgba(app.session.tools.foreground), crate::color_picker_ui::inks_model([0.0, 1.0, 0.0, 0.0]));
+    // The same display colour with another K: only the inks differ.
+    let edited = [0.0, 1.0, 0.0, 0.1];
+    let after = PickedColor::in_model(super::srgba(app.session.tools.foreground), crate::color_picker_ui::inks_model(edited));
+    super::set_color(&mut app, PanelTarget::Foreground, &EditEvent::set(craft::behavior::Mixed::Same(before), after, "Color".into(), None));
+    let kept = app.session.tools.picked_role_cmyk(0).expect("the edited inks are kept");
+    assert!(crate::color_picker_ui::same_inks(kept, edited), "{kept:?}");
 }
